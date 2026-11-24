@@ -452,12 +452,27 @@ public class SDKSynchronizer: Synchronizer {
         }
 
         let checkpoint = checkpointSource.birthday(for: birthday ?? BlockHeight(chainTip))
+        // Zecky: the built-in checkpoints stop at the engine's release, so a
+        // recent birthday would start the scan weeks back (and hold up every
+        // wallet's "up to date" until it is done). For a birthday past the
+        // newest checkpoint, take the server's tree state at exactly that
+        // block. A wrong tree state can only make notes unspendable until a
+        // rescan, never move funds; on any problem, the checkpoint is used.
+        var treeState = checkpoint.treeState()
+        if let birthday, birthday > checkpoint.height, birthday <= BlockHeight(chainTip),
+           let exact = try? await initializer.lightWalletService.getTreeState(
+               BlockID(height: UInt64(birthday)),
+               mode: await sdkFlags.ifTor(.uniqueTor)
+           ),
+           exact.height == UInt64(birthday) {
+            treeState = exact
+        }
 
         let accountUUID = try await initializer.rustBackend.importAccount(
             ufvk: ufvk,
             seedFingerprint: seedFingerprint,
             zip32AccountIndex: zip32AccountIndex,
-            treeState: checkpoint.treeState(),
+            treeState: treeState,
             recoverUntil: chainTip,
             purpose: purpose,
             name: name,
