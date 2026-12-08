@@ -127,6 +127,13 @@ protocol LightWalletdInfo {
 
     /// example: "/MagicBean:4.1.1/"
     var zcashdSubversion: String { get }
+
+    /// Zecky (NU8 phase 1): the next network upgrade the server knows of and
+    /// its activation height; "" and 0 when it reports none. Servers differ in
+    /// what they put here (some report the newest active upgrade instead), so
+    /// it is only one vote, never acted on alone.
+    var upgradeName: String { get }
+    var upgradeHeight: UInt64 { get }
 }
 
 protocol LightWalletServiceResponse {

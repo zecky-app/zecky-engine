@@ -1189,6 +1189,24 @@ public class SDKSynchronizer: Synchronizer {
         return (state.hash, state.saplingTree, state.orchardTree, state.ironwoodTree)
     }
 
+    /// Zecky (NU8 phase 1): one server's GetLightdInfo, over a fresh Tor
+    /// circuit, for the app's own check of an announced network upgrade
+    /// (several independent servers, or the owner's node, must agree).
+    /// Reads only; changes nothing in the wallet.
+    public func serverInfoOverTor(from endpoint: LightWalletEndpoint) async throws -> ZeckyServerInfo {
+        let torClient = initializer.container.resolve(TorClient.self)
+        try await torClient.prepare()
+        let service = LightWalletGRPCServiceOverTor(endpoint: endpoint, tor: torClient)
+        let info = try await service.getInfo(mode: .uniqueTor)
+        return ZeckyServerInfo(
+            chainName: info.chainName,
+            consensusBranchID: info.consensusBranchID,
+            blockHeight: info.blockHeight,
+            upgradeName: info.upgradeName,
+            upgradeHeight: info.upgradeHeight
+        )
+    }
+
     public func getTreeState(height: UInt64) async throws -> Data {
         let treeState = try await initializer.lightWalletService.getTreeState(
             BlockID(height: height),

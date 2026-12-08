@@ -63,9 +63,25 @@ extension ValidateServerAction: Action {
                 throw ZcashError.compactBlockProcessorConsensusBranchID
             }
 
-            guard remoteBranchID == localBranch else {
-                throw ZcashError.compactBlockProcessorWrongConsensusBranchId(localBranch, remoteBranchID)
+            // Zecky (NU8 safety net, Dec 2026): after NU8 the server reports
+            // NU8's branch ID while this engine still knows NU7 as its newest,
+            // and every sync would stop here. Compact scanning does not change
+            // with NU8 (Zcash Labs, Dec 2026), so for exactly NU8, and only when
+            // the engine is already in its newest known upgrade (forward only),
+            // syncing goes on and the app pauses sending until it is updated.
+            // Any other mismatch still stops. Kept in memory only.
+            if remoteBranchID != localBranch {
+                let newest = try rustBackend.consensusBranchIdFor(height: Int32.max)
+                switch ZeckyNextUpgrade.decide(remote: remoteBranchID, local: localBranch, newest: newest) {
+                case .upgradeAhead:
+                    ZeckyNextUpgrade.shared.set(remoteBranchID)
+                    await context.update(state: .fetchUTXO)
+                    return context
+                case .match, .mismatch:
+                    throw ZcashError.compactBlockProcessorWrongConsensusBranchId(localBranch, remoteBranchID)
+                }
             }
+            ZeckyNextUpgrade.shared.set(nil)
 
             // Past the Ironwood (NU6.3) activation, compact-block scanning is what detects the
             // wallet's shielded transactions; status requests by transaction id are scoped to
