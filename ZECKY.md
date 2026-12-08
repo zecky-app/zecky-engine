@@ -80,6 +80,61 @@ reddsa 0.6.1
   `maxScannedHeight()`. No Rust code changed, so 4.0.0-zecky.4 ships the
   4.0.0-zecky.3 library files byte for byte, with the same checksums.
 
+## NU8 (for every app on this engine, 8 Dec 2026)
+
+Rule: every existing `zcashlc_*` function keeps its name, parameters and
+behaviour. NU8 only adds new functions. Lock it iPhone and Flip it use the
+library and header only (through `fetch-engine.sh`); their Swift layer is
+react-native-zcash plus their own patch, so nothing in this repository's
+Swift reaches them unless they port it.
+
+**Done, Swift only (`cf72705`, branch `tor-submit`, not tagged):** the
+library and header are the 4.0.0-zecky.5 ones, byte for byte, with the same
+checksums. Nothing changes for the two React Native apps. To mirror, if
+wanted (each is a few lines):
+
+- `LightWalletdInfo` passes on `upgradeName` and `upgradeHeight` (already
+  in the protobuf).
+- `SDKSynchronizer.serverInfoOverTor(from:)`: one server's GetLightdInfo,
+  each over its own Tor circuit (same pattern as `treeStateOverTor`).
+- `ValidateServerAction`: the NU8 safety net, with the decision in
+  `ZeckyNextUpgrade.decide(remote:local:newest:)`: NU8 (0x42E13092) is
+  accepted only when the engine is at its newest known upgrade; anything
+  else still stops; kept in memory only. The iPhone patch (Onwards
+  `844e4af`) already has the same logic.
+
+The quorum and the allowlist live in each app, not in the engine (Lock it
+Mac: `NetworkUpgrade.swift`, `NU8Check`): only "NU8", after NU7, nothing
+stored; the owner's node decides alone, otherwise 2 of 3 servers over Tor
+from zec.rocks, eu.zec.stardust.rest and rpc.fastz.cash must name the same
+height.
+
+**Planned, once zcash_protocol 0.12 is released (with `BranchId::Nu8`):**
+how the NU8 height reaches Rust. This engine already has the pattern:
+`zcashlc_set_custom_network` sets a process-wide value that `parse_network`
+reads, and most functions that take a `network_id` go through
+`parse_network` (counted 8 Dec: lib.rs 45 of 47, derivation.rs 11 of 11,
+migration.rs 3 of 30; the rest needs check before writing, and code that
+matches `NetworkParams::Standard(MainNetwork)`, as lib.rs does for the
+anchor retention, must keep working). NU8 follows it:
+
+- New: `zcashlc_set_nu8_activation_height(network_id: u32, height: i64) -> bool`.
+  `height` is the agreed NU8 height, or -1 to clear it. Kept in memory only
+  (a lock around one optional value per network), never written anywhere.
+- `parse_network` wraps Mainnet/Testnet in a parameters type that answers
+  NU8's activation with that height (None when cleared) and everything
+  else exactly as before. NU8 can only be set after NU7 (forward only);
+  any other upgrade cannot be set at all (allowlisted).
+- When to call: right before building a payment (propose, create, PCZT),
+  with the height the app's check agreed on, and with -1 when there is
+  none. Nothing else changes: the same proposal and transaction functions,
+  same parameters.
+- Until it is called, the engine behaves exactly as today (NU8 unknown).
+
+Not written yet. When it is: a new tag (library and header change), its
+SwiftPM checksum, library and header SHA-256 here, and the two apps move
+together.
+
 ## Checkpoints
 
 The bundled chain checkpoints seed a new wallet's birthday: a wallet starts
