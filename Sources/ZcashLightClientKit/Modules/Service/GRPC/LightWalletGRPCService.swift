@@ -32,6 +32,59 @@ public enum OnionProxy {
     }
 }
 
+/// Zecky: holds gRPC's outgoing bytes until the SOCKS5 tunnel to the onion
+/// is open, then lets them through. NIOSOCKS's own handler drops such held
+/// writes without failing them when the connection closes before the tunnel
+/// opens (Tor did not reach the onion in time): gRPC would then wait on them
+/// for ever, and a debug build of SwiftNIO stops the app ("leaking an
+/// unfulfilled Promise", seen 9 Dec 2026). Here every held write is failed
+/// instead, so gRPC sees a plain connection error and reconnects.
+final class OnionWriteGate: ChannelDuplexHandler, RemovableChannelHandler {
+    typealias InboundIn = NIOAny
+    typealias OutboundIn = NIOAny
+
+    struct TunnelClosed: Error {}
+
+    private var open = false
+    private var held: [(NIOAny, EventLoopPromise<Void>?)] = []
+    private var flushHeld = false
+
+    func write(context: ChannelHandlerContext, data: NIOAny, promise: EventLoopPromise<Void>?) {
+        if open { context.write(data, promise: promise) } else { held.append((data, promise)) }
+    }
+
+    func flush(context: ChannelHandlerContext) {
+        if open { context.flush() } else { flushHeld = true }
+    }
+
+    func userInboundEventTriggered(context: ChannelHandlerContext, event: Any) {
+        if event is SOCKSProxyEstablishedEvent, !open {
+            open = true
+            let writes = held
+            held = []
+            for (data, promise) in writes { context.write(data, promise: promise) }
+            if flushHeld || !writes.isEmpty { context.flush() }
+            flushHeld = false
+        }
+        context.fireUserInboundEventTriggered(event)
+    }
+
+    func channelInactive(context: ChannelHandlerContext) {
+        failHeld()
+        context.fireChannelInactive()
+    }
+
+    func handlerRemoved(context: ChannelHandlerContext) {
+        failHeld()
+    }
+
+    private func failHeld() {
+        let writes = held
+        held = []
+        for (_, promise) in writes { promise?.fail(TunnelClosed()) }
+    }
+}
+
 typealias Channel = GRPC.GRPCChannel
 
 extension LightdInfo: LightWalletdInfo {}
@@ -187,7 +240,11 @@ class LightWalletGRPCService: LightWalletService {
             connectHost = "127.0.0.1"
             connectPort = proxyPort
             builder = builder.withDebugChannelInitializer { (nioChannel: NIOCore.Channel) in
-                nioChannel.pipeline.addHandler(SOCKSClientHandler(targetAddress: target), position: .first)
+                // The SOCKS step first (next to the network), then the gate.
+                nioChannel.pipeline.addHandlers(
+                    [SOCKSClientHandler(targetAddress: target), OnionWriteGate()],
+                    position: .first
+                )
             }
         }
 
