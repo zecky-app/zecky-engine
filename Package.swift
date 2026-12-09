@@ -11,12 +11,17 @@ let useLocalFFI = FileManager.default.fileExists(atPath: packageDir + "/LocalPac
 
 var dependencies: [Package.Dependency] = [
     .package(url: "https://github.com/grpc/grpc-swift.git", from: "1.24.2"),
-    .package(url: "https://github.com/stephencelis/SQLite.swift.git", from: "0.15.3")
+    .package(url: "https://github.com/stephencelis/SQLite.swift.git", from: "0.15.3"),
+    // Zecky: NIOSOCKS, for onion servers through the app's local Tor proxy.
+    // Already in the graph (grpc-swift uses swift-nio-extras); listed so the
+    // engine may use one of its products.
+    .package(url: "https://github.com/apple/swift-nio-extras.git", from: "1.24.0")
 ]
 
 var sdkDependencies: [Target.Dependency] = [
     .product(name: "SQLite", package: "SQLite.swift"),
     .product(name: "GRPC", package: "grpc-swift"),
+    .product(name: "NIOSOCKS", package: "swift-nio-extras"),
 ]
 
 var targets: [Target] = []

@@ -11,6 +11,26 @@ import GRPC
 import NIO
 import NIOHPACK
 import NIOTransportServices
+import NIOCore
+import NIOSOCKS
+
+/// Zecky: the local SOCKS5 port of the app's own Tor client (Arti, started by
+/// the app), through which a lightwalletd at a .onion address is reached.
+/// 0 (the default) means none: an onion server then cannot be reached.
+/// Every other server is connected to exactly as before.
+public enum OnionProxy {
+    private static let lock = NSLock()
+    private static var _port: Int = 0
+
+    public static var port: Int {
+        get { lock.lock(); defer { lock.unlock() }; return _port }
+        set { lock.lock(); defer { lock.unlock() }; _port = newValue }
+    }
+
+    static func isOnion(_ host: String) -> Bool {
+        host.lowercased().hasSuffix(".onion")
+    }
+}
 
 typealias Channel = GRPC.GRPCChannel
 
@@ -144,7 +164,7 @@ class LightWalletGRPCService: LightWalletService {
         ClientConnection.usingPlatformAppropriateTLS(for: group) :
         ClientConnection.insecure(group: group)
 
-        let channel = connectionBuilder
+        var builder = connectionBuilder
             .withKeepalive(
                 ClientConnectionKeepalive(
                     interval: .seconds(15),
@@ -152,7 +172,26 @@ class LightWalletGRPCService: LightWalletService {
                 )
             )
             .withConnectivityStateDelegate(connectionManager, executingOn: queue)
-            .connect(host: host, port: port)
+
+        // Zecky: an onion server is reached through the app's local Tor proxy.
+        // The connection goes to 127.0.0.1 (never to the onion name, which the
+        // system refuses), and a SOCKS5 handshake naming the onion comes first
+        // on every new connection; it holds gRPC's own bytes back until Tor
+        // has the circuit. Keep-alive, time limits and reconnecting stay as
+        // for every server.
+        var connectHost = host
+        var connectPort = port
+        let proxyPort = OnionProxy.port
+        if OnionProxy.isOnion(host), proxyPort > 0 {
+            let target = SOCKSAddress.domain(host, port: port)
+            connectHost = "127.0.0.1"
+            connectPort = proxyPort
+            builder = builder.withDebugChannelInitializer { (nioChannel: NIOCore.Channel) in
+                nioChannel.pipeline.addHandler(SOCKSClientHandler(targetAddress: target), position: .first)
+            }
+        }
+
+        let channel = builder.connect(host: connectHost, port: connectPort)
 
         self.channel = channel
 
