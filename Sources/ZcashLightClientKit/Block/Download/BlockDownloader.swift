@@ -131,7 +131,17 @@ actor BlockDownloaderImpl {
             } else {
                 // In case that limit is larger than Constants.rebuildStreamAfterBatchesCount * batchSize we need to set upper bound of the range like
                 // this. This is not normal operational mode but something can request to download whole sync range at one go for example.
-                let streamRange = range.lowerBound...max(downloadToHeight, range.lowerBound + maxAmountBlocksDownloadedByStream)
+                // Zecky (10 Dec 2026): never past the end of the sync range, which
+                // is the tip the server itself reported. Upstream reaches a few
+                // hundred blocks beyond it to reuse one stream; lightwalletd and
+                // Zaino serve what they have, but a server that checks the whole
+                // range first (Ztreamer: "range exceeds compact tip") refuses it,
+                // and the wallet stalls at the tip. When the tip moves on, a new
+                // stream is made (downloadTo >= downloadStreamCreatedAtRange).
+                let streamRange = range.lowerBound...min(
+                    max(downloadToHeight, range.lowerBound + maxAmountBlocksDownloadedByStream),
+                    max(syncRange.upperBound, range.upperBound)
+                )
                 logger.debug("Creating new stream for range \(streamRange.lowerBound)...\(streamRange.upperBound)")
 
                 downloadStreamCreatedAtRange = streamRange
