@@ -232,13 +232,19 @@ class LightWalletGRPCService: LightWalletService {
         // on every new connection; it holds gRPC's own bytes back until Tor
         // has the circuit. Keep-alive, time limits and reconnecting stay as
         // for every server.
+        //
+        // Fails closed: without the proxy (the app's gateway did not start),
+        // an onion name is never handed to the system to connect to, which
+        // could ask the network's DNS for it. The connection then goes to
+        // port 1 on this Mac, where nothing listens, and fails like any
+        // unreachable server (11 Dec 2026).
         var connectHost = host
         var connectPort = port
         let proxyPort = OnionProxy.port
-        if OnionProxy.isOnion(host), proxyPort > 0 {
+        if OnionProxy.isOnion(host) {
             let target = SOCKSAddress.domain(host, port: port)
             connectHost = "127.0.0.1"
-            connectPort = proxyPort
+            connectPort = proxyPort > 0 ? proxyPort : 1
             builder = builder.withDebugChannelInitializer { (nioChannel: NIOCore.Channel) in
                 // The SOCKS step first (next to the network), then the gate.
                 nioChannel.pipeline.addHandlers(
