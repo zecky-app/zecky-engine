@@ -253,7 +253,22 @@ fn apply_signatures_to_one(
 ) -> anyhow::Result<Vec<u8>> {
     let pczt =
         pczt::parse(unsigned_bytes).map_err(|e| anyhow::anyhow!("parse unsigned pczt: {e:?}"))?;
-    let mut signer = Signer::new(pczt).map_err(|e| anyhow::anyhow!("signer init: {e:?}"))?;
+    // pczt 0.11: the Signer takes the network of the signing keys and refuses a PCZT of another
+    // coin type. This call has no wallet or network (see the module doc); the PCZT is one the
+    // engine itself built for this account, so its own coin type names the network.
+    let network = {
+        use zcash_protocol::consensus::{NetworkConstants as _, NetworkType};
+        let coin_type = *pczt.global().coin_type();
+        if coin_type == NetworkType::Main.coin_type() {
+            NetworkType::Main
+        } else if coin_type == NetworkType::Test.coin_type() {
+            NetworkType::Test
+        } else {
+            return Err(anyhow::anyhow!("signer init: unknown coin type {coin_type}"));
+        }
+    };
+    let mut signer =
+        Signer::new(pczt, network).map_err(|e| anyhow::anyhow!("signer init: {e:?}"))?;
     for sig in sigs {
         signer
             .apply_orchard_spend_auth_signature(sig)

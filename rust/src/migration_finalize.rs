@@ -152,7 +152,8 @@ pub(crate) fn prove_due_transaction<C, P, R>(
 ) -> anyhow::Result<Option<engine::ProvedTransaction>>
 where
     C: zcash_protocol::consensus::Parameters,
-    P: MigrationProver,
+    // zcash_pool_migration 0.3: the engine proves for the Orchard -> Ironwood crossing only.
+    P: MigrationProver<Crossing = zcash_pool_migration::pools::crossing::OrchardToIronwood>,
     P::Error: ProveErrorClass + std::fmt::Display,
     R: rand::Rng + rand::CryptoRng,
 {

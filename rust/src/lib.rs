@@ -33,20 +33,21 @@ use uuid::Uuid;
 use transparent::{
     address::TransparentAddress,
     bundle::{OutPoint, TxOut},
-    keys::TransparentKeyScope,
 };
+use zcash_keys::{address::TransparentReceiver, keys::transparent::TransparentKeyScope};
 use zcash_address::ZcashAddress;
 use zcash_client_backend::{
     address::Address,
     data_api::{
         Account, AccountBirthday, AccountPurpose, CoinbaseFilter, InputSource, MaxSpendMode,
-        SeedRelevance, TransactionDataRequest, TransactionStatus, TransparentKeyOrigin,
+        SeedRelevance, TransactionDataRequest, TransactionExpiry, TransactionStatus,
+        TransparentKeyOrigin,
         WalletCommitmentTrees, WalletRead, WalletWrite, Zip32Derivation,
         anchor_retention::AnchorRetentionInterval,
         chain::{CommitmentTreeRoot, scan_cached_blocks},
         scanning::ScanPriority,
         wallet::{
-            self, SignerView, SpendingKeys, create_pczt_from_proposal,
+            self, SignerView, SpendPurpose, SpendingKeys, create_pczt_from_proposal,
             create_proposed_transactions, decrypt_and_store_transaction,
             extract_and_store_transaction_from_pczt,
             input_selection::{GreedyInputSelector, LockFilter, LockedInputPolicy, SpendPolicy},
@@ -59,6 +60,7 @@ use zcash_client_backend::{
         DecodingError, Era, ReceiverRequirement, ReceiverRequirementError, UnifiedAddressRequest,
         UnifiedFullViewingKey, UnifiedSpendingKey,
     },
+    proposal::MaxTransactionSize,
     proto::{proposal::Proposal, service::TreeState},
     tor::http::{HttpError, cryptex},
     wallet::{Exposure, GapMetadata, NoteId, OvkPolicy, WalletTransparentOutput},
@@ -925,7 +927,9 @@ pub unsafe extern "C" fn zcashlc_get_single_use_taddr(
         let mut db_data = unsafe { wallet_db(db_data, db_data_len, network)? };
         let account_uuid = account_uuid_from_bytes(account_uuid_bytes)?;
 
-        match db_data.reserve_next_n_ephemeral_addresses(account_uuid, 1) {
+        // A single-use address handed out on its own has no transaction yet: reserved for good,
+        // as before 0.26 (never released).
+        match db_data.reserve_next_n_ephemeral_addresses(account_uuid, 1, TransactionExpiry::NEVER) {
             Ok(addrs) => {
                 if let Some((addr, meta)) = addrs.first() {
                     match meta.exposure() {
@@ -1094,10 +1098,14 @@ pub unsafe extern "C" fn zcashlc_list_transparent_receivers(
         // Zashi does not support standalone keys, so we do not request standalone receivers.
         match db_data.get_transparent_receivers(account_uuid, true, false) {
             Ok(receivers) => {
+                // zcash_client_backend 0.26 (NU8) also lists post-quantum (ZIP 333)
+                // receivers. This list is of transparent addresses, so only legacy
+                // receivers are returned; Zecky does not provision post-quantum ones.
                 let keys = receivers
                     .keys()
-                    .map(|receiver| {
-                        let address_str = receiver.encode(&network);
+                    .filter_map(|receiver| receiver.legacy())
+                    .map(|taddr| {
+                        let address_str = taddr.encode(&network);
                         ffi::EncodedKey::new(account_uuid, &address_str)
                     })
                     .collect::<Vec<_>>();
@@ -1143,16 +1151,17 @@ pub unsafe extern "C" fn zcashlc_get_verified_transparent_balance(
             .context("Target height not available; scan required.")?;
         let utxos = db_data
             .get_spendable_transparent_outputs(
-                &taddr,
+                &TransparentReceiver::from(taddr),
                 target,
                 confirmations_policy,
+                SpendPurpose::Shielding,
                 CoinbaseFilter::AllTransparentOutputs,
                 LockFilter::Policy(&LockedInputPolicy::Exclude),
             )
             .map_err(|e| anyhow!("Error while fetching verified transparent balance: {}", e))?;
         let amount = utxos
             .iter()
-            .map(|utxo| utxo.txout().value())
+            .map(|utxo| utxo.value())
             .sum::<Option<Zatoshis>>()
             .ok_or_else(|| anyhow!("Balance overflowed MAX_MONEY."))?;
         Ok(ZatBalance::from(amount).into())
@@ -1211,6 +1220,7 @@ pub unsafe extern "C" fn zcashlc_get_verified_transparent_balance_for_account(
                         taddr,
                         target,
                         confirmations_policy,
+                        SpendPurpose::Shielding,
                         CoinbaseFilter::AllTransparentOutputs,
                         LockFilter::Policy(&LockedInputPolicy::Exclude),
                     )
@@ -1221,7 +1231,7 @@ pub unsafe extern "C" fn zcashlc_get_verified_transparent_balance_for_account(
             .collect::<Result<Vec<_>, _>>()?
             .iter()
             .flatten()
-            .map(|utxo| utxo.txout().value())
+            .map(|utxo| utxo.value())
             .sum::<Option<Zatoshis>>()
             .ok_or_else(|| anyhow!("Balance overflowed MAX_MONEY."))?;
 
@@ -1260,15 +1270,16 @@ pub unsafe extern "C" fn zcashlc_get_total_transparent_balance(
             .context("Target height not available; scan required.")?;
         let amount = db_data
             .get_spendable_transparent_outputs(
-                &taddr,
+                &TransparentReceiver::from(taddr),
                 target,
                 wallet::ConfirmationsPolicy::new_symmetrical(NonZeroU32::MIN, true),
+                SpendPurpose::Shielding,
                 CoinbaseFilter::AllTransparentOutputs,
                 LockFilter::Policy(&LockedInputPolicy::Exclude),
             )
             .map_err(|e| anyhow!("Error while fetching total transparent balance: {}", e))?
             .iter()
-            .map(|utxo| utxo.txout().value())
+            .map(|utxo| utxo.value())
             .sum::<Option<Zatoshis>>()
             .ok_or_else(|| anyhow!("Balance overflowed MAX_MONEY."))?;
 
@@ -1895,6 +1906,10 @@ pub unsafe extern "C" fn zcashlc_suggest_scan_ranges(
                     ScanPriority::OpenAdjacent => 30,
                     ScanPriority::FoundNote => 40,
                     ScanPriority::ChainTip => 50,
+                    // New in zcash_client_sqlite 0.24 (NU8 release): ranges in the
+                    // chain-tip pruning window that keep the wallet's anchor, ordered
+                    // between ChainTip and Verify. The Swift `ScanRange.Priority` knows 55.
+                    ScanPriority::Anchor => 55,
                     ScanPriority::Verify => 60,
                 },
             })
@@ -2397,6 +2412,7 @@ pub unsafe extern "C" fn zcashlc_propose_transfer(
             req,
             wallet::ConfirmationsPolicy::try_from(confirmations_policy)?,
             &spend_policy,
+            MaxTransactionSize::default(),
             lock_inputs,
             proposed_version,
         )
@@ -2515,6 +2531,7 @@ pub unsafe extern "C" fn zcashlc_propose_send_max_transfer(
             mode,
             confirmation_policy,
             &locked_input_policy,
+            MaxTransactionSize::default(),
             lock_inputs,
         )
         .map_err(|e| {
@@ -2634,6 +2651,7 @@ pub unsafe extern "C" fn zcashlc_propose_transfer_from_uri(
             req,
             wallet::ConfirmationsPolicy::try_from(confirmations_policy)?,
             &spend_policy,
+            MaxTransactionSize::default(),
             lock_inputs,
             proposed_version,
         )
@@ -2758,9 +2776,9 @@ pub unsafe extern "C" fn zcashlc_propose_shielding(
                         // Zashi does not support standalone keys, so we do not request standalone receivers.
                         if db_data
                             .get_transparent_receivers(account_uuid, true, false)?
-                            .contains_key(&addr)
+                            .contains_key(&TransparentReceiver::from(addr))
                         {
-                            Ok(Some(addr))
+                            Ok(Some(TransparentReceiver::from(addr)))
                         } else {
                             Err(anyhow!("Transparent receiver does not belong to account"))
                         }
@@ -2799,7 +2817,7 @@ pub unsafe extern "C" fn zcashlc_propose_shielding(
         //
         // Finally, if there are only ephemeral addresses, select value for exactly one of those
         // addresses.
-        let from_addrs: Vec<TransparentAddress> = match transparent_receiver {
+        let from_addrs: Vec<TransparentReceiver> = match transparent_receiver {
             Some(addr) => account_receivers
                 .get(&addr)
                 .and_then(|(_, balance)| {
@@ -2847,6 +2865,7 @@ pub unsafe extern "C" fn zcashlc_propose_shielding(
             account_uuid,
             confirmations_policy,
             CoinbaseFilter::AllTransparentOutputs,
+            MaxTransactionSize::default(),
             lock_inputs,
         )
         .map_err(|e| anyhow!("Error while shielding transaction: {}", e))?;
@@ -3183,7 +3202,9 @@ pub unsafe extern "C" fn zcashlc_pczt_requires_sapling_proofs(
         let pczt_bytes = unsafe { slice::from_raw_parts(pczt_ptr, pczt_len) };
         let pczt = Pczt::parse(pczt_bytes).map_err(|e| anyhow!("Invalid PCZT: {:?}", e))?;
 
-        let prover = Prover::new(pczt);
+        // pczt 0.11: the Prover validates the PCZT when it is created.
+        let prover =
+            Prover::new(pczt).map_err(|e| anyhow!("Invalid PCZT for proving: {:?}", e))?;
 
         Ok(prover.requires_sapling_proofs())
     });
@@ -3251,7 +3272,9 @@ pub unsafe extern "C" fn zcashlc_add_proofs_to_pczt(
         let pczt_branch_id = BranchId::try_from(*pczt.global().consensus_branch_id())
             .map_err(|_| anyhow!("PCZT has an invalid consensus branch id"))?;
 
-        let mut prover = Prover::new(pczt);
+        // pczt 0.11: the Prover validates the PCZT when it is created.
+        let mut prover =
+            Prover::new(pczt).map_err(|e| anyhow!("Invalid PCZT for proving: {:?}", e))?;
 
         // Orchard and Ironwood share the Orchard-family proving system. The circuit
         // governing each pool under this PCZT's consensus branch selects the proving
@@ -3537,7 +3560,9 @@ pub unsafe extern "C" fn zcashlc_transaction_data_requests(
                     }
                     TransactionDataRequest::TransactionsInvolvingAddress(v) => {
                         ffi::TransactionDataRequest::TransactionsInvolvingAddress {
-                            address: CString::new(v.address().encode(&network))
+                            // A t-address for a legacy receiver, as before 0.26; a
+                            // post-quantum receiver is looked up by its own Unified Address.
+                            address: CString::new(v.lookup_address(&network).encode())
                                 .unwrap()
                                 .into_raw(),
                             block_range_start: v.block_range_start().into(),
@@ -4451,7 +4476,7 @@ pub unsafe extern "C" fn zcashlc_tor_lwd_conn_fetch_utxos_by_address(
         let addr = TransparentAddress::decode(&network, addr_str)?;
 
         let mut found = None;
-        if let Some(meta) = db_data.get_transparent_address_metadata(account_uuid, &addr)? {
+        if let Some(meta) = db_data.get_transparent_address_metadata(account_uuid, &TransparentReceiver::from(addr))? {
             lwd_conn.with_taddress_utxos(
                 &network,
                 addr,
@@ -4572,7 +4597,7 @@ pub unsafe extern "C" fn zcashlc_tor_lwd_conn_check_single_use_taddr(
 
             if found.is_none() {
                 let offset_seconds = check_delay_seconds(&network, meta.exposure(), cur_height);
-                db_data.schedule_next_check(&addr, offset_seconds)?;
+                db_data.schedule_next_check(&TransparentReceiver::from(addr), offset_seconds)?;
             }
         }
 
@@ -4709,23 +4734,29 @@ pub extern "C" fn zcashlc_set_custom_network(
         return false;
     };
 
-    let local = LocalNetwork {
-        overwinter: height(overwinter),
-        sapling: height(sapling),
-        blossom: height(blossom),
-        heartwood: height(heartwood),
-        canopy: height(canopy),
-        nu5: height(nu5),
-        nu6: height(nu6),
-        nu6_1: height(nu6_1),
-        nu6_2: height(nu6_2),
-        nu6_3: height(nu6_3),
-        // NU7 (zcash_protocol 0.11) added a required `nu7` activation height. The C ABI of
-        // this function is frozen (the Swift layer passes exactly ten heights), so a custom /
-        // regtest network has NU7 *not activated* — the same as passing a negative height.
-        // TODO(nu7): add an `nu7: i64` parameter (and `NetworkActivationHeights.nu7` on the
-        // Swift side) in a coordinated ABI change, to test against a node with NU7 nuparams.
-        nu7: None,
+    // zcash_protocol 0.12 (NU8): `LocalNetwork` is built from activation steps, in order. Each
+    // given height becomes one step; a negative height leaves that upgrade out, as before.
+    // NU7 and NU8 stay not activated on a custom / regtest network: the C ABI of this
+    // function is frozen at ten heights (see the TODO below).
+    // TODO(nu7, nu8): add `nu7` and `nu8` parameters (and the Swift side) in a coordinated ABI
+    // change, to test against a node with NU7/NU8 nuparams.
+    let steps: Vec<(NetworkUpgrade, BlockHeight)> = [
+        (NetworkUpgrade::Overwinter, overwinter),
+        (NetworkUpgrade::Sapling, sapling),
+        (NetworkUpgrade::Blossom, blossom),
+        (NetworkUpgrade::Heartwood, heartwood),
+        (NetworkUpgrade::Canopy, canopy),
+        (NetworkUpgrade::Nu5, nu5),
+        (NetworkUpgrade::Nu6, nu6),
+        (NetworkUpgrade::Nu6_1, nu6_1),
+        (NetworkUpgrade::Nu6_2, nu6_2),
+        (NetworkUpgrade::Nu6_3, nu6_3),
+    ]
+    .into_iter()
+    .filter_map(|(upgrade, value)| height(value).map(|h| (upgrade, h)))
+    .collect();
+    let Ok(local) = LocalNetwork::new(&steps) else {
+        return false;
     };
 
     match CUSTOM_PARAMS.write() {
@@ -4861,8 +4892,34 @@ mod tests {
         assert_eq!(at(NU7_ACTIVATION - 1), NU6_3_BRANCH_ID);
         assert_eq!(at(NU7_ACTIVATION), NU7_BRANCH_ID);
         assert_eq!(at(NU7_ACTIVATION + 1), NU7_BRANCH_ID);
-        assert_eq!(at(4_000_000), NU7_BRANCH_ID);
         assert_eq!(u32::from(BranchId::Nu7), NU7_BRANCH_ID);
+    }
+
+    /// NU8 (zcash_protocol 0.12, 17 Dec 2026): branch 0x42E13092 from block 3,685,000 on
+    /// Mainnet and 4,726,000 on Testnet, NU7 right before it.
+    #[test]
+    fn branch_id_for_height_selects_nu8_from_its_activation() {
+        const NU7_BRANCH_ID: u32 = 0x7719_0AD9;
+        const NU8_BRANCH_ID: u32 = 0x42E1_3092;
+        const NU8_MAINNET: i32 = 3_685_000;
+        const NU8_TESTNET: i32 = 4_726_000;
+        let main = |h: i32| zcashlc_branch_id_for_height(h, NETWORK_ID_MAINNET) as u32;
+        let test = |h: i32| zcashlc_branch_id_for_height(h, NETWORK_ID_TESTNET) as u32;
+
+        assert_eq!(
+            MainNetwork.activation_height(NetworkUpgrade::Nu8),
+            Some(BlockHeight::from_u32(NU8_MAINNET as u32)),
+        );
+        assert_eq!(main(NU8_MAINNET - 1), NU7_BRANCH_ID);
+        assert_eq!(main(NU8_MAINNET), NU8_BRANCH_ID);
+        assert_eq!(main(4_000_000), NU8_BRANCH_ID);
+        assert_eq!(
+            TestNetwork.activation_height(NetworkUpgrade::Nu8),
+            Some(BlockHeight::from_u32(NU8_TESTNET as u32)),
+        );
+        assert_eq!(test(NU8_TESTNET - 1), NU7_BRANCH_ID);
+        assert_eq!(test(NU8_TESTNET), NU8_BRANCH_ID);
+        assert_eq!(u32::from(BranchId::Nu8), NU8_BRANCH_ID);
     }
 
     /// Only the production network gets the ZIP 318 grid, whose anonymity set depends on every
@@ -4885,22 +4942,11 @@ mod tests {
     /// encoding, so it must not inherit the production grid along with that identity.
     #[test]
     fn a_mainnet_based_custom_network_is_not_the_production_network() {
-        let height = Some(BlockHeight::from_u32(1));
         let custom = NetworkParams::Custom {
             base: NetworkType::Main,
-            local: LocalNetwork {
-                overwinter: height,
-                sapling: height,
-                blossom: height,
-                heartwood: height,
-                canopy: height,
-                nu5: height,
-                nu6: height,
-                nu6_1: height,
-                nu6_2: height,
-                nu6_3: height,
-                nu7: height,
-            },
+            // zcash_protocol 0.12: every upgrade through NU7 at block 1, as before.
+            local: LocalNetwork::new(&[(NetworkUpgrade::Nu7, BlockHeight::from_u32(1))])
+                .expect("one step activates in order"),
         };
         assert_eq!(
             anchor_retention_interval(custom),

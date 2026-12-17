@@ -109,6 +109,7 @@ pub(crate) fn propose_orchard_to_ironwood(
         mode,
         confirmations_policy,
         &locked_input_policy,
+        zcash_client_backend::proposal::MaxTransactionSize::default(),
         lock_inputs,
     )
     .map_err(|e| anyhow!("Error creating the migration proposal: {}", e))

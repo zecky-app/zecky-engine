@@ -1087,7 +1087,9 @@ fn commit_or_resume(
                     .transactions()
                     .iter()
                     .filter(|t| matches!(t.state(), MigrationTxState::AwaitingSignature))
-                    .map(|t| (t.id(), t.pczt().clone(), action_weight(t.kind())))
+                    // zcash_pool_migration 0.3: `pczt()` is `None` only for a `Planned` (not yet
+                    // built) transaction, which the filter above already excludes.
+                    .filter_map(|t| t.pczt().map(|p| (t.id(), p.to_vec(), action_weight(t.kind()))))
                     .collect();
                 return Ok((state, unsigned));
             }
@@ -1195,8 +1197,11 @@ fn serve_for_broadcast(
         .transactions()
         .iter()
         .find(|t| t.id() == id)
-        .map(|t| <[u8; 32]>::from(t.txid()))
-        .ok_or_else(|| anyhow!("no migration transaction with id {}", u32::from(id)))?;
+        .ok_or_else(|| anyhow!("no migration transaction with id {}", u32::from(id)))?
+        // zcash_pool_migration 0.3: a `Planned` transaction has no txid yet.
+        .txid()
+        .map(<[u8; 32]>::from)
+        .ok_or_else(|| anyhow!("migration transaction {} is not built yet", u32::from(id)))?;
     let mut store = account_store(&ctx.wallet, ctx.account, &mut ctx.store_conn)?;
     let tx = store
         // zcash_client_sqlite 0.23: extraction takes its RNG explicitly (was the OS RNG).
@@ -1385,7 +1390,8 @@ fn prove_named_rows(
             // on, so what the platform retrieves by is exactly what it submits and records under.
             if let Some(txid) = row
                 .filter(|t| matches!(t.kind(), MigrationTxKind::Preparation { .. }))
-                .map(|t| <[u8; 32]>::from(t.txid()))
+                .and_then(|t| t.txid())
+                .map(<[u8; 32]>::from)
             {
                 outcome.preparation_txids.push(txid);
             }
@@ -2575,12 +2581,20 @@ pub unsafe extern "C" fn zcashlc_free_migration_keystone_batch_decode_result(
 // Advance step / progress
 // ============================================================================================
 
+/// The Orchard spending key of `usk`. zcash_keys 0.18 (NU8 release) makes it optional; a
+/// migration out of Orchard needs it.
+fn orchard_sk(usk: &zcash_keys::keys::UnifiedSpendingKey) -> anyhow::Result<&SpendingKey> {
+    usk.orchard()
+        .ok_or_else(|| anyhow!("the spending key has no Orchard key to migrate from"))
+}
+
 /// The account's live spendable Orchard balance (what is still in the old pool).
 fn remaining_orchard(ctx: &mut CallCtx) -> anyhow::Result<Zatoshis> {
     let backend = account_migration(&ctx.wallet, ctx.account, &mut ctx.store_conn)?;
     use zcash_pool_migration::engine::MigrationBackend;
     let values = backend
-        .spendable_orchard_note_values()
+        // zcash_pool_migration 0.3: renamed (the crossing's source pool, Orchard).
+        .spendable_source_note_values()
         .map_err(|e| anyhow!("reading the account's spendable Orchard notes failed: {e}"))?;
     values
         .into_iter()
@@ -2987,7 +3001,9 @@ fn encode_transaction_status(
         5
     } else {
         match ts.state() {
-            MigrationTxState::AwaitingSignature => 0,
+            // zcash_pool_migration 0.3: `Planned` is committed but not built yet; its next step
+            // is the same as an unsigned one (build, then sign), and the Swift side knows 0..5.
+            MigrationTxState::Planned | MigrationTxState::AwaitingSignature => 0,
             MigrationTxState::Signed => 1,
             MigrationTxState::Proved => 2,
             MigrationTxState::Broadcast { .. } => 3,
@@ -3315,7 +3331,7 @@ pub unsafe extern "C" fn zcashlc_migration_sign_note_split(
         let usk = unsafe { crate::decode_usk(usk_ptr, usk_len)? };
 
         let (mut state, _) =
-            commit_or_resume(&mut ctx, Some(usk.orchard()), false, proposal_handle)?;
+            commit_or_resume(&mut ctx, Some(orchard_sk(&usk)?), false, proposal_handle)?;
 
         // The preparation transaction to prove now and return for immediate broadcast (see
         // [`ceremony_preparation_pick`] for which row and why). Proven now, against the wallet's
@@ -3615,7 +3631,7 @@ pub unsafe extern "C" fn zcashlc_migration_sign_and_store_schedule(
     let res = catch_panic(|| {
         let mut ctx = unsafe { open(db_data, db_data_len, account_uuid_bytes, network_id)? };
         let usk = unsafe { crate::decode_usk(usk_ptr, usk_len)? };
-        commit_or_resume(&mut ctx, Some(usk.orchard()), false, proposal_handle)?;
+        commit_or_resume(&mut ctx, Some(orchard_sk(&usk)?), false, proposal_handle)?;
         Ok(true)
     });
     unwrap_exc_or(res, false)
@@ -3836,7 +3852,7 @@ pub unsafe extern "C" fn zcashlc_migration_take_preparation_by_txid(
         let row = state
             .transactions()
             .iter()
-            .find(|t| <[u8; 32]>::from(t.txid()) == txid)
+            .find(|t| t.txid().map(<[u8; 32]>::from) == Some(txid))
             .ok_or_else(|| {
                 anyhow!(
                     "no migration transaction with txid {}",
@@ -3901,7 +3917,7 @@ pub unsafe extern "C" fn zcashlc_migration_record_transfer_result(
                 // artifact the engine handed it, which is worth naming rather than silently
                 // recording a broadcast of a transaction that was never sent.
                 if let Some(stored) = state.transactions().iter().find(|t| t.id() == id)
-                    && <[u8; 32]>::from(stored.txid()) != txid
+                    && stored.txid().map(<[u8; 32]>::from) != Some(txid)
                 {
                     return Err(anyhow!(
                         "the reported broadcast txid does not match transfer {}'s own transaction",
@@ -4102,7 +4118,7 @@ pub unsafe extern "C" fn zcashlc_migration_refresh_stale_transfers(
         let mut rng = OsRng;
         let mut backend = account_migration(&ctx.wallet, ctx.account, &mut ctx.store_conn)?;
         for id in &expired {
-            if let Some(sk) = usk.as_ref().map(|usk| usk.orchard()) {
+            if let Some(sk) = usk.as_ref().map(orchard_sk).transpose()? {
                 engine::rebuild_expired_transfer(
                     &ctx.network,
                     &backend,
@@ -4621,21 +4637,26 @@ mod tests {
         state: MigrationTxState,
         lock_owner: Option<MigrationLockOwner>,
     ) -> MigrationTransaction {
+        // The row's own id. Where the lifecycle state carries a copy, that IS this value: the
+        // engine writes one id per transaction, so a fixture stating two different ones would
+        // describe a row no store can represent.
+        let txid = match state {
+            MigrationTxState::Broadcast { txid } | MigrationTxState::Mined { txid, .. } => txid,
+            _ => TxId::from_bytes([u32::from(id) as u8; 32]),
+        };
+        // zcash_pool_migration 0.3: the PCZT and txid travel together as the built artifact,
+        // absent only for a `Planned` (not yet built) transaction.
+        let built = state
+            .is_built()
+            .then(|| zcash_pool_migration::engine::BuiltTransaction::from_parts(pczt, txid));
         MigrationTransaction::from_parts(
             id,
             kind,
-            pczt,
+            built,
             depends_on,
             scheduled_height,
             expiry_height,
             anchor_boundary,
-            // The row's own id. Where the lifecycle state carries a copy, that IS this value: the
-            // engine writes one id per transaction, so a fixture stating two different ones would
-            // describe a row no store can represent.
-            match state {
-                MigrationTxState::Broadcast { txid } | MigrationTxState::Mined { txid, .. } => txid,
-                _ => TxId::from_bytes([u32::from(id) as u8; 32]),
-            },
             state,
             lock_owner,
             None,
@@ -4645,7 +4666,9 @@ mod tests {
                 vec![[0u8; 32]]
             },
             None,
+            None,
         )
+        .expect("a fixture's artifact matches its state")
     }
 
     fn test_state_from_parts(
@@ -5871,7 +5894,7 @@ mod tests {
         use zcash_client_backend::proto::compact_formats::CompactOrchardAction;
         use zcash_note_encryption::Domain;
 
-        let fvk = FullViewingKey::from(usk.orchard());
+        let fvk = FullViewingKey::from(usk.orchard().expect("the fixture usk has an Orchard key"));
         let recipient = fvk.address_at(0u32, Scope::External);
 
         let mut rng = StdRng::seed_from_u64(0x1806_0002 + seed_offset);
@@ -6077,12 +6100,12 @@ mod tests {
 
         // The adapter's index space as the ENGINE addresses it: one entry per selected note, in
         // selection order, each read through BOTH public accessors — the value from
-        // `spendable_orchard_note_values` and the note itself from `resolve_wallet_note(i)`,
+        // `spendable_source_note_values` and the note itself from `resolve_wallet_note(i)`,
         // asserted to agree. That agreement is the index-space stability the engine's
         // `PrepInput::Wallet { index }` depends on.
         let snapshot = |backend: &AccountMigration<'_>| -> Vec<(u64, [u8; 32])> {
             let values = backend
-                .spendable_orchard_note_values()
+                .spendable_source_note_values()
                 .expect("selection must succeed");
             values
                 .iter()
@@ -6198,7 +6221,7 @@ mod tests {
 
         let usk = unsafe { crate::decode_usk(usk_bytes.as_ptr(), usk_bytes.len()) }
             .expect("the fixture usk decodes");
-        let (state, unsigned) = commit_or_resume(&mut ctx, Some(usk.orchard()), false, handle)
+        let (state, unsigned) = commit_or_resume(&mut ctx, Some(usk.orchard().expect("Orchard key")), false, handle)
             .expect("commit with the plan's own handle must succeed");
         assert!(
             unsigned.is_empty(),
@@ -6273,7 +6296,7 @@ mod tests {
 
         let usk = unsafe { crate::decode_usk(usk_bytes.as_ptr(), usk_bytes.len()) }
             .expect("the fixture usk decodes");
-        let err = commit_or_resume(&mut ctx, Some(usk.orchard()), false, handle1)
+        let err = commit_or_resume(&mut ctx, Some(usk.orchard().expect("Orchard key")), false, handle1)
             .expect_err("committing with the SUPERSEDED first handle must fail");
         let message = err.to_string();
         assert!(
@@ -6340,7 +6363,7 @@ mod tests {
         )
         .expect("the foreign usk must derive");
 
-        let err = commit_or_resume(&mut ctx, Some(foreign_usk.orchard()), false, handle)
+        let err = commit_or_resume(&mut ctx, Some(foreign_usk.orchard().expect("Orchard key")), false, handle)
             .expect_err("committing with a foreign spending key must fail");
         let message = err.to_string();
         assert!(
@@ -6708,6 +6731,7 @@ mod tests {
             let pczt = pczt::parse(pczt_bytes)
                 .unwrap_or_else(|e| panic!("{label} must parse as a PCZT: {e:?}"));
             pczt::roles::verifier::Verifier::new(pczt)
+                .unwrap_or_else(|e| panic!("{label} must validate as a PCZT: {e:?}"))
                 .with_orchard::<core::convert::Infallible, _>(|bundle| {
                     check_bundle(
                         bundle,
@@ -7393,7 +7417,7 @@ mod tests {
         use orchard::note::{Note, NoteVersion, RandomSeed, Rho};
         use orchard::value::NoteValue;
         use rand::Rng as RngCore;
-        use zcash_primitives::transaction::fees::zip317::MARGINAL_FEE;
+        use zcash_primitives::transaction::fees::zip317::marginal_fee;
         use zcash_protocol::consensus::MAIN_NETWORK;
 
         let mut rng = StdRng::seed_from_u64(1806);
@@ -7420,7 +7444,8 @@ mod tests {
         // The builder enforces exact balance: the spent note carries the crossing value plus the
         // canonical ZIP 317 fee of the 3-logical-action transfer shape.
         let crossing = 100_000_000u64;
-        let fee = 3 * u64::from(MARGINAL_FEE);
+        // zcash_primitives 0.32: the marginal fee in effect at the target height (ZIP 2009).
+        let fee = 3 * u64::from(marginal_fee(&MAIN_NETWORK, BlockHeight::from_u32(target_height)));
         let note = Note::from_parts(
             fvk.address_at(0u32, Scope::External),
             NoteValue::from_raw(crossing + fee),
@@ -7697,7 +7722,7 @@ mod tests {
             .expect("the transfer row remains");
         assert_eq!(
             tx.pczt(),
-            &pczt_bytes,
+            Some(pczt_bytes.as_slice()),
             "the expired artifact must be untouched"
         );
         assert!(
@@ -7732,6 +7757,7 @@ mod tests {
 
     impl MigrationProver for RecordingProver {
         type Error = TestProveError;
+        type Crossing = zcash_pool_migration::pools::crossing::OrchardToIronwood;
 
         fn prove_transfer(
             &mut self,
@@ -7774,6 +7800,7 @@ mod tests {
 
     impl MigrationProver for FailingProver {
         type Error = TestProveError;
+        type Crossing = zcash_pool_migration::pools::crossing::OrchardToIronwood;
 
         fn prove_transfer(
             &mut self,
@@ -7823,7 +7850,7 @@ mod tests {
         preparation_anchor: Option<BlockHeight>,
     ) -> anyhow::Result<Option<()>>
     where
-        P: MigrationProver,
+        P: MigrationProver<Crossing = zcash_pool_migration::pools::crossing::OrchardToIronwood>,
         P::Error: migration_finalize::ProveErrorClass + std::fmt::Display,
     {
         // The proof comes out as a value now (nothing says `Proved` until it is consumed); these
@@ -7866,6 +7893,7 @@ mod tests {
 
     impl MigrationProver for FirstFailsProver {
         type Error = TestProveError;
+        type Crossing = zcash_pool_migration::pools::crossing::OrchardToIronwood;
 
         fn prove_transfer(
             &mut self,
@@ -7987,7 +8015,7 @@ mod tests {
             .expect("fixture pczt re-serializes");
         assert_eq!(
             tx.pczt(),
-            &expected,
+            Some(expected.as_slice()),
             "the stored artifact must be the proven PCZT the prover returned"
         );
     }
@@ -8272,7 +8300,7 @@ mod tests {
         id: MigrationTransferId,
     ) -> anyhow::Result<bool>
     where
-        P: MigrationProver,
+        P: MigrationProver<Crossing = zcash_pool_migration::pools::crossing::OrchardToIronwood>,
         P::Error: ProveErrorClass + std::fmt::Display,
     {
         let tx_state = state

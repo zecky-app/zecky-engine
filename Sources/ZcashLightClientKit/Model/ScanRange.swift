@@ -15,6 +15,10 @@ struct ScanRange {
         case openAdjacent = 30
         case foundNote = 40
         case chainTip = 50
+        /// zcash_client_sqlite 0.24 (NU8 release): queued ranges in the chain-tip pruning
+        /// window that keep the wallet's anchor, scanned before everything but `verify`.
+        /// The Rust side reports 55; without this case `init` would stop the app.
+        case anchor = 55
         case verify = 60
 
         init(_ value: UInt8) {
