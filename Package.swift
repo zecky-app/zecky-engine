@@ -31,14 +31,14 @@ if useLocalFFI {
     sdkDependencies.append(.product(name: "libzcashlc", package: "libzcashlc"))
 } else {
     // Zecky (audit C-51): the Zecky engine release, not the upstream 4.0.0
-    // binary (which knows no NU7). This asset has every slice, macOS
+    // binary (which knows neither NU7 nor NU8). This asset has every slice, macOS
     // included; the iPhone app uses libzcashlc.xcframework.zip of the same
     // release, which has the iOS slices as plain static libraries.
     targets.append(
         .binaryTarget(
             name: "libzcashlc",
-            url: "https://github.com/zecky-app/zecky-engine/releases/download/v4.0.0-zecky.5/libzcashlc-swiftpm.xcframework.zip",
-            checksum: "35a3e6829555d4a3f5a5b0aafea5577318e8f81d8b27ec6a2de98ce76ba15a7c"
+            url: "https://github.com/zecky-app/zecky-engine/releases/download/v4.0.0-zecky.7/libzcashlc-swiftpm.xcframework.zip",
+            checksum: "3e5abc490478c98d9d901354e412d6e6d8dfdfec26bb0890b03e426037c554de"
         )
     )
     sdkDependencies.append("libzcashlc")

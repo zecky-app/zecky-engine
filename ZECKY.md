@@ -135,6 +135,21 @@ Not written yet. When it is: a new tag (library and header change), its
 SwiftPM checksum, library and header SHA-256 here, and the two apps move
 together.
 
+**Releases with NU8 built in.** v4.0.0-zecky.6 (`9c06295`, 17 Dec 2026)
+moved the core to the NU8 releases of librustzcash; it had no release file.
+v4.0.0-zecky.7 is the same code with `Package.swift` naming its release
+file (21 Dec 2026):
+
+- `libzcashlc-swiftpm.xcframework.zip` (every slice): SHA-256
+  `3e5abc490478c98d9d901354e412d6e6d8dfdfec26bb0890b03e426037c554de`
+- macOS library inside it: SHA-256
+  `df7b546a50fd6aabb44727914f91a19a6ccb05f58c52b060a958d5a88dc58648`
+- header `zcashlc.h`: unchanged since zecky.5,
+  `1d9cada2baa1c0f3c7f8035422e1feecd9f0bd696ce7b07ea686313d2844a2dc`
+
+Built with `make ffi-all` on the owner's Mac (Xcode 27.3), the library Lock
+it for Mac builds 23 to 25 ran with.
+
 ## Checkpoints
 
 The bundled chain checkpoints seed a new wallet's birthday: a wallet starts
